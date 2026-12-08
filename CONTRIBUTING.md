@@ -6,9 +6,9 @@ constructive, and professional.
 
 ## Building
 
-mach-deflate is built with the released Mach compiler that CI pins (`MACH_VERSION` in
-`.github/workflows/ci.yml`). Install that release for your host and put `mach`
-on `PATH`.
+mach-deflate is built with the newest released Mach compiler that the `mach` range in
+`mach.toml` allows, as CI does. Install one for your host and put `mach` on
+`PATH`. mach's installer picks it when `MACH_VERSION` is set to that range.
 
 ```bash
 git clone https://github.com/briar-systems/mach-deflate.git
