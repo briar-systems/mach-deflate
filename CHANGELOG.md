@@ -9,6 +9,12 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-08
+
+### Changed
+
+- Requires mach `^7` instead of `^7.0.0-rc.1`, and CI and CD build with mach 7.0.0.
+
 ## [0.1.0] - 2026-11-23
 
 ### Added
