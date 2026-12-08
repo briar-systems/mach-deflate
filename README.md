@@ -14,7 +14,7 @@ Add the dependency to `mach.toml`:
 ```toml
 [dep.deflate]
 git = "https://github.com/briar-systems/mach-deflate"
-ref = "branch/dev"
+version = "^0.1.1"
 ```
 
 Then import each module you use by its source path in the package, such as:
