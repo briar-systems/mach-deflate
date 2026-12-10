@@ -9,6 +9,12 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-10
+
+### Fixed
+
+- `zlib.decompress` counted the inflater's read-ahead past a stream's end as consumed, so a caller reading zlib streams back to back, as a git packfile lays them out, lost the start of the next one. The call that finishes a stream gives those bytes back and reports exactly the stream's own length (#29).
+
 ## [0.1.1] - 2026-12-08
 
 ### Changed
