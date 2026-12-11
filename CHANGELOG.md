@@ -9,6 +9,12 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-11
+
+### Changed
+
+- The compiler range is `^8`, and dependencies are pinned in `mach.toml` (mach#5311).
+
 ## [0.1.3] - 2026-12-11
 
 ### Changed
