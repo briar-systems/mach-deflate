@@ -9,6 +9,13 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-11
+
+### Changed
+
+- The compiler range admits mach 8: `mach = ">=7.17.0, <9"`.
+- The std dependency moves to 10.8.3, the first std release that admits mach 8.
+
 ## [0.1.2] - 2026-12-10
 
 ### Fixed
