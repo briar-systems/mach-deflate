@@ -32,7 +32,9 @@ use A: std.allocator;
 
 $if (capability.HOSTED) {
     use std.allocator.page;
-    use T: std.allocator.testing;
+    use T:        std.allocator.testing;
+    use io_error: std.io.error;
+    use std.system.os;
 }
 
 use deflate.crc32;
@@ -1185,9 +1187,11 @@ $if (capability.HOSTED) {
     }
 
     #[testing]
-    fun refusing_deallocate(ctx: ptr, p: ptr, size: usize, align: usize) i64 {
+    fun refusing_deallocate(ctx: ptr, p: ptr, size: usize, align: usize) err[A.Error] {
         val r: *Refusing = ctx::*Refusing;
-        if (r.refuse) { ret REFUSED_RELEASE; }
+        if (r.refuse) {
+            ret err[A.Error].err{A.Error.release{os.error(REFUSED_RELEASE, io_error.OP_RELEASE)}};
+        }
         ret r.backing.fn_deallocate(r.backing.ctx, p, size, align);
     }
 
@@ -1261,9 +1265,9 @@ $if (capability.HOSTED) {
         var z: Decompressor = res_created.ok;
         r.refuse = true;
         val err_held: err[A.Error] = dnit(?z);
-        if (!sel err_held.err)                       { ret 9; }
-        if (!sel err_held.err.release)               { ret 9; }
-        if (err_held.err.release != REFUSED_RELEASE) { ret 10; }
+        if (!sel err_held.err)                            { ret 9; }
+        if (!sel err_held.err.release)                    { ret 9; }
+        if (err_held.err.release.code != REFUSED_RELEASE) { ret 10; }
         val res_driven: res[usize, I.InflateError] = drive(?z, ?C_G_PY6[0], 71, ?obuf[0], 51);
         if (sel res_driven.err)  { ret 11; }
         if (res_driven.ok != 51) { ret 11; }
