@@ -2,8 +2,9 @@
 #
 # the encoder is a resumable state machine driven with caller buffers, the
 # mirror of deflate.inflate: compress takes input and writes what is ready,
-# finish declares the end of input and drains the rest. every call reports what
-# it consumed and wrote, so input chunks may be released and output drained in
+# flush writes everything taken so far and leaves the stream open, finish
+# declares the end of input and drains the rest. every call reports what it
+# consumed and wrote, so input chunks may be released and output drained in
 # pieces of any size.
 #
 # matching is LZ77 over a sliding window with a hash chain, tuned by zlib's
@@ -12,12 +13,14 @@
 # stored, fixed and dynamic huffman block, the dynamic codes length limited with
 # ties broken by symbol. block boundaries and window slides fall on token
 # boundaries, never on input chunk boundaries, so the output is a function of
-# the input, the level and the container alone: the same on every host and
-# however the input is fed.
+# the input, the level, the container and the positions flush was asked for at:
+# the same on every host and however the input is fed.
 #
 # a block is also cut at every window slide, so its bytes are always still in
 # the window when the stored form is the smallest. that is what lets bound size
-# a whole stream exactly enough for compress_into.
+# a whole stream exactly enough for compress_into. flush cuts blocks where the
+# caller asks, so bound sizes a flushed stream only with FLUSH_BOUND added for
+# each flush.
 #
 # the window, hash chains, token buffer and pending output come from one
 # allocation of SCRATCH bytes made by init, so a freestanding caller can carve
@@ -97,6 +100,10 @@ val U16S: usize = 155680;
 # bytes init allocates, in one allocation aligned for u16
 pub val SCRATCH: usize = 311360;
 
+# the most bytes one flush adds to a stream over what bound allows it: the block
+# it cuts short and the empty stored block that ends it, at 42 bits each
+pub val FLUSH_BOUND: usize = 11;
+
 def Phase: u8;
 val P_BODY: Phase = 0;
 val P_TAIL: Phase = 1;
@@ -116,7 +123,7 @@ val R_DRAINED: Ran = 2;
 # full:      dst cannot hold the whole stream (compress_into); the payload
 #            carries the committed counts
 # closed:    the encoder's scratch was released, or was never acquired
-# finished:  input after finish declared its end
+# finished:  input or a flush after finish declared the end
 pub tag DeflateError: u8 {
     alloc: A.Error;
     level;
@@ -128,7 +135,8 @@ pub tag DeflateError: u8 {
 
 # streaming DEFLATE encoder state
 #
-# create with init, feed with compress, end with finish, release with dnit.
+# create with init, feed with compress, write out what is held with flush, end
+# with finish, release with dnit.
 # all fields are internal; the surface is the functions below.
 pub rec Deflater {
     a:   *A.Allocator;
@@ -168,6 +176,9 @@ pub rec Deflater {
     pstart: usize;
     plen:   usize;
 
+    # input was taken since the stream began or was last flushed
+    unflushed: bool;
+
     phase: Phase;
     check: u32;
     total: u64;
@@ -190,7 +201,8 @@ val CFG_CHAIN: [10]u16 = [10]u16{0, 4, 8, 32, 16, 32, 128, 256, 1024, 4096};
 # the most bytes a stream of src_len input bytes compresses to
 #
 # every block costs at most its stored form, five bytes over its input, and a
-# block holds at least TOKENS input bytes or ends at a window slide.
+# block holds at least TOKENS input bytes or ends at a window slide. a stream
+# that is flushed needs FLUSH_BOUND more for each flush.
 # ---
 # src_len:   input length
 # container: framing the stream carries
@@ -443,6 +455,18 @@ fun put_byte(z: *Deflater, b: u8) {
     z.plen         = z.plen + 1;
 }
 
+# start a stored block of len bytes, which leaves the output on a byte boundary
+# for the bytes themselves
+fun put_stored_header(z: *Deflater, last: bool, len: usize) {
+    put(z, last::u32, 1);
+    put(z, 0, 2);
+    align(z);
+    put_byte(z, (len & 0xFF)::u8);
+    put_byte(z, ((len >> 8) & 0xFF)::u8);
+    put_byte(z, (~len & 0xFF)::u8);
+    put_byte(z, ((~len >> 8) & 0xFF)::u8);
+}
+
 fun dist_code(z: *Deflater, d: usize) usize {
     if (d <= 256) { ret z.dcode[d - 1]::usize; }
     ret z.dcode[256 + ((d - 1) >> 7)]::usize;
@@ -623,13 +647,7 @@ fun emit_block(z: *Deflater, last: bool) {
     if (dyn_bits < best) { best = dyn_bits; }
 
     if (z.level == 0 || stored_bits <= best) {
-        put(z, last::u32, 1);
-        put(z, 0, 2);
-        align(z);
-        put_byte(z, (span & 0xFF)::u8);
-        put_byte(z, ((span >> 8) & 0xFF)::u8);
-        put_byte(z, (~span & 0xFF)::u8);
-        put_byte(z, ((~span >> 8) & 0xFF)::u8);
+        put_stored_header(z, last, span);
         memory.raw_copy((?z.pend[z.plen])::ptr, (?z.win[z.block_start])::ptr, span);
         z.plen = z.plen + span;
     }
@@ -845,8 +863,11 @@ fun step_lazy(z: *Deflater) {
 }
 
 # advance over the window until a block is ready, input runs short, or (when
-# flushing) the input is exhausted
-fun run(z: *Deflater, flush: bool) Ran {
+# exhausting) every byte taken is tallied
+#
+# exhausting stops at the last byte rather than waiting for the lookahead a full
+# match needs, and leaves no deferred match behind, so more input may follow it.
+fun run(z: *Deflater, exhaust: bool) Ran {
     for {
         if (z.ntok == TOKENS) {
             emit_block(z, false);
@@ -864,7 +885,7 @@ fun run(z: *Deflater, flush: bool) Ran {
 
         if (z.level == 0) {
             if (z.lookahead == 0) {
-                if (flush) { ret R_DRAINED; }
+                if (exhaust) { ret R_DRAINED; }
                 ret R_STARVED;
             }
             var adv: usize = z.lookahead;
@@ -875,7 +896,7 @@ fun run(z: *Deflater, flush: bool) Ran {
             cnt;
         }
 
-        if (z.lookahead < MIN_LOOKAHEAD && !flush) { ret R_STARVED; }
+        if (z.lookahead < MIN_LOOKAHEAD && !exhaust) { ret R_STARVED; }
         if (z.lookahead == 0) {
             if (z.match_avail) {
                 tally_literal(z, z.strstart - 1);
@@ -901,6 +922,7 @@ fun fill(z: *Deflater, src: *u8, src_len: usize) usize {
     if (z.container == GZIP) { z.check = crc32.update(z.check, src, room); }
     z.total     = z.total + room::u64;
     z.lookahead = z.lookahead + room;
+    z.unflushed = true;
     ret room;
 }
 
@@ -1005,6 +1027,7 @@ pub fun reset(z: *Deflater) {
     z.bitcnt      = 0;
     z.pstart      = 0;
     z.plen        = 0;
+    z.unflushed   = false;
     z.phase       = P_BODY;
     z.total       = 0;
     z.check       = 0;
@@ -1139,6 +1162,40 @@ pub fun compress(z: *Deflater, src: *u8, src_len: usize, dst: *u8, dst_len: usiz
         consumed = consumed + fill(z, ?src[consumed], src_len - consumed);
         if (run(z, false) == R_BLOCK) { cnt; }
         if (consumed == src_len)      { ret progress(I.NEED_INPUT, consumed, written); }
+    }
+}
+
+# write out every byte taken so far and keep the stream open
+#
+# the bytes written by the end of it decode to everything fed before it. it ends
+# on a byte boundary with an empty stored block, the bytes 00 00 FF FF last, as
+# zlib's Z_SYNC_FLUSH does. the window is kept, so later input still matches
+# what came before. each flush costs up to FLUSH_BOUND bytes and cuts a block
+# short, so flushing often compresses worse.
+#
+# repeat with more output space while it returns OUTPUT_FULL. NEED_INPUT means
+# the flush is all in dst and the stream takes more input. input fed before that
+# joins the flush, which then ends after it. a flush with no input since the
+# last one, or since the stream began, only drains what is pending.
+# ---
+# z:       encoder created by init
+# dst:     where compressed bytes go
+# dst_len: space available at dst
+# ret:     what the call accomplished, or closed, or finished after finish
+pub fun flush(z: *Deflater, dst: *u8, dst_len: usize) res[I.Progress, DeflateError] {
+    if (z.mem == nil)      { ret res[I.Progress, DeflateError].err{DeflateError.closed{}}; }
+    if (z.phase != P_BODY) { ret res[I.Progress, DeflateError].err{DeflateError.finished{}}; }
+
+    var written: usize = 0;
+    for {
+        written = written + drain(z, ?dst[written], dst_len - written);
+        if (z.plen != 0)  { ret progress(I.OUTPUT_FULL, 0, written); }
+        if (!z.unflushed) { ret progress(I.NEED_INPUT, 0, written); }
+
+        if (run(z, true) == R_BLOCK) { cnt; }
+        if (z.bend > z.block_start)  { emit_block(z, false); }
+        put_stored_header(z, false, 0);
+        z.unflushed = false;
     }
 }
 
@@ -1432,6 +1489,139 @@ $if (capability.HOSTED) {
             }
             li = li + 1;
         }
+        ret 0;
+    }
+
+    # feed the corpus in pieces of in_chunk, flushing after each and draining
+    # through out_chunk bytes, and check at every flush that what was written so
+    # far decodes to what was fed so far
+    # ---
+    # ret: 0, or the code of the check that failed
+    #[testing]
+    fun stream_flushed(level: u8, container: Container, n: usize, in_chunk: usize, out_chunk: usize) i64 {
+        var a: A.Allocator;
+        page.make(?a);
+
+        val res_made: res[Deflater, DeflateError] = init(?a, level, container);
+        if (sel res_made.err) { ret 1; }
+        var z: Deflater = res_made.ok;
+        fin { dnit(?z); }
+
+        val res_reader: res[I.Inflater, I.InflateError] = I.init(?a);
+        if (sel res_reader.err) { ret 2; }
+        var reader: I.Inflater = res_reader.ok;
+        fin { I.dnit(?reader); }
+
+        # raw deflate data starts past the container's header
+        var at: usize = 0;
+        if (container == ZLIB) { at = 2; }
+        if (container == GZIP) { at = 10; }
+
+        var in_off:  usize = 0;
+        var out_off: usize = 0;
+        var decoded: usize = 0;
+        var flushes: usize = 0;
+        for (in_off < n) {
+            var stop: usize = in_off + in_chunk;
+            if (stop > n) { stop = n; }
+            for (in_off < stop) {
+                val res_fed: res[I.Progress, DeflateError] = compress(?z, ?corpus[in_off], stop - in_off, ?chunked[out_off], out_chunk);
+                if (sel res_fed.err) { ret 3; }
+                in_off  = in_off + res_fed.ok.consumed;
+                out_off = out_off + res_fed.ok.written;
+            }
+
+            var open: bool = true;
+            for (open) {
+                val res_flushed: res[I.Progress, DeflateError] = flush(?z, ?chunked[out_off], out_chunk);
+                if (sel res_flushed.err)          { ret 4; }
+                if (res_flushed.ok.consumed != 0) { ret 5; }
+                out_off = out_off + res_flushed.ok.written;
+                open    = res_flushed.ok.status == I.OUTPUT_FULL;
+            }
+            flushes = flushes + 1;
+            if (chunked[out_off - 4] != 0 || chunked[out_off - 3] != 0)       { ret 6; }
+            if (chunked[out_off - 2] != 0xFF || chunked[out_off - 1] != 0xFF) { ret 6; }
+
+            # a second flush has nothing new to write
+            val res_idle: res[I.Progress, DeflateError] = flush(?z, ?chunked[out_off], out_chunk);
+            if (sel res_idle.err)                                               { ret 7; }
+            if (res_idle.ok.status != I.NEED_INPUT || res_idle.ok.written != 0) { ret 7; }
+
+            val res_read: res[I.Progress, I.InflateError] = I.decompress(?reader, ?chunked[at], out_off - at, ?unpacked[decoded], CORPUS_LEN - decoded);
+            if (sel res_read.err) { ret 8; }
+            at      = at + res_read.ok.consumed;
+            decoded = decoded + res_read.ok.written;
+            if (decoded != in_off) { ret 9; }
+        }
+
+        var done: bool = false;
+        for (!done) {
+            val res_end: res[I.Progress, DeflateError] = finish(?z, ?chunked[out_off], out_chunk);
+            if (sel res_end.err) { ret 10; }
+            out_off = out_off + res_end.ok.written;
+            done    = res_end.ok.status == I.DONE;
+        }
+        if (out_off > bound(n, container) + flushes * FLUSH_BOUND) { ret 11; }
+
+        val res_tail: res[I.Progress, I.InflateError] = I.decompress(?reader, ?chunked[at], out_off - at, ?unpacked[decoded], CORPUS_LEN - decoded);
+        if (sel res_tail.err)             { ret 12; }
+        if (res_tail.ok.status != I.DONE) { ret 13; }
+        var i: usize = 0;
+        for (i < n) {
+            if (unpacked[i] != corpus[i]) { ret 14; }
+            i = i + 1;
+        }
+        ret 0;
+    }
+
+    # text and incompressible input, in one byte pieces, small ones, and ones that
+    # cross a block and a window slide
+    test deflate__flush_writes_everything_fed_so_far {
+        var level: u8 = 0;
+        for (level <= MAX_LEVEL) {
+            var container: Container = RAW;
+            for (container <= GZIP) {
+                make_corpus(0, 2000);
+                if (stream_flushed(level, container, 2000, 1, 1) != 0)  { ret 1; }
+                if (stream_flushed(level, container, 2000, 37, 1) != 0) { ret 2; }
+                make_corpus(1, 2000);
+                if (stream_flushed(level, container, 2000, 1, 7) != 0) { ret 3; }
+                make_corpus(0, 150000);
+                if (stream_flushed(level, container, 150000, 70001, 1) != 0)  { ret 4; }
+                if (stream_flushed(level, container, 150000, 997, 4096) != 0) { ret 5; }
+                make_corpus(1, 150000);
+                if (stream_flushed(level, container, 150000, 65274, 1000) != 0) { ret 6; }
+                container = container + 1;
+            }
+            level = level + 1;
+        }
+        ret 0;
+    }
+
+    # a flush before any input writes only the container's header, and one after
+    # the end is refused
+    test deflate__flush_without_input_and_after_the_end {
+        var a: A.Allocator;
+        page.make(?a);
+        val res_made: res[Deflater, DeflateError] = init(?a, 6, GZIP);
+        if (sel res_made.err) { ret 1; }
+        var z: Deflater = res_made.ok;
+
+        val res_empty: res[I.Progress, DeflateError] = flush(?z, ?packed[0], 64);
+        if (sel res_empty.err)                                                 { ret 2; }
+        if (res_empty.ok.status != I.NEED_INPUT || res_empty.ok.written != 10) { ret 3; }
+
+        val res_ended: res[I.Progress, DeflateError] = finish(?z, ?packed[0], 64);
+        if (sel res_ended.err) { ret 4; }
+        val res_late: res[I.Progress, DeflateError] = flush(?z, ?packed[0], 64);
+        if (!sel res_late.err)          { ret 5; }
+        if (!sel res_late.err.finished) { ret 6; }
+
+        dnit(?z);
+        val res_closed: res[I.Progress, DeflateError] = flush(?z, ?packed[0], 64);
+        if (!sel res_closed.err)        { ret 7; }
+        if (!sel res_closed.err.closed) { ret 8; }
         ret 0;
     }
 
