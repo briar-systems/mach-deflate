@@ -14,7 +14,7 @@ Add the dependency to `mach.toml`:
 ```toml
 [dep.deflate]
 git = "https://github.com/briar-systems/mach-deflate"
-version = "^0.1.1"
+version = "^0.2.0"
 ```
 
 Then import each module you use by its source path in the package, such as:
@@ -32,6 +32,20 @@ The package has these modules:
 - `deflate.format`: the DEFLATE tables shared by compression and decompression
 - `deflate.adler32`: the Adler-32 checksum
 - `deflate.crc32`: the CRC-32 checksum
+
+
+## Flushing a stream
+
+`deflate.deflate` holds back input until a block is worth writing. When the receiver has
+to have what was fed so far, as with a live HTTP response, call `flush(z, dst, dst_len)`
+and repeat it while it returns `OUTPUT_FULL`, advancing output by `written`. At
+`NEED_INPUT` every byte fed before it can be decoded from the bytes written, and
+`compress` carries on with the same window. This is zlib's `Z_SYNC_FLUSH`: the output so
+far ends on a byte boundary with an empty stored block, the bytes `00 00 FF FF`.
+
+A flush with nothing fed since the last one writes nothing new. Each other one costs up
+to `FLUSH_BOUND` bytes and ends a block early, so flush when the receiver is waiting and
+not after every write.
 
 
 ## Complete gzip streams
