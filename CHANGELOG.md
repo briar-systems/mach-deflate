@@ -9,6 +9,12 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-26
+
+### Added
+
+- `deflate.flush` writes out everything fed so far and keeps the stream open, as zlib's `Z_SYNC_FLUSH` does (#36). `FLUSH_BOUND` is the most one flush adds to what `bound` says. The output of a stream that never flushes does not change.
+
 ## [0.2.0] - 2026-12-22
 
 ### Changed
